@@ -9,6 +9,7 @@ const EXTENSION_SETTINGS_KEY = 'mcp';
 
 interface ExtensionSettings {
   enabled: boolean;
+  displayImagesInChat: boolean;
 }
 
 function getExtensionSettings(): ExtensionSettings {
@@ -18,6 +19,7 @@ function getExtensionSettings(): ExtensionSettings {
 
 const DEFAULT_SETTINGS: ExtensionSettings = {
   enabled: false,
+  displayImagesInChat: true,
 };
 
 function initializeDefaultSettings(): void {
@@ -88,6 +90,13 @@ async function handleUIChanges(): Promise<void> {
         labelSpan.text(originalSpanText);
         toggle.prop('disabled', false);
       }, 1500);
+    });
+
+  $('#mcp_display_images')
+    .prop('checked', settings.displayImagesInChat)
+    .on('change', function () {
+      settings.displayImagesInChat = $(this).prop('checked');
+      globalContext.saveSettingsDebounced();
     });
 
   /**
