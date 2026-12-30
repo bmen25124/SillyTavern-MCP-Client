@@ -27,6 +27,153 @@ interface ServerData {
 }
 const PLUGIN_ID = 'mcp';
 
+const VALID_IMAGE_EXTENSIONS = ['bmp', 'png', 'jpg', 'webp', 'jpeg', 'jfif', 'gif'];
+
+/**
+ * Maps the mimeType of an MCP image content block to an image file extension
+ * accepted by the SillyTavern server.
+ * @param mimeType The mimeType of the MCP image content block.
+ * @returns A valid image file extension.
+ */
+function getExtensionFromMimeType(mimeType: unknown): string {
+  const subtype = typeof mimeType === 'string' ? mimeType.split('/')[1]?.split(';')[0]?.trim().toLowerCase() : undefined;
+  if (subtype === 'jpeg') {
+    return 'jpg';
+  }
+  return typeof subtype === 'string' && VALID_IMAGE_EXTENSIONS.includes(subtype) ? subtype : 'png';
+}
+
+/**
+ * Uploads base64 image data to the SillyTavern server.
+ * @param base64Data Raw base64 image data (no data URL prefix).
+ * @param format Image file extension.
+ * @param characterName Character name for the subfolder.
+ * @param fileName File name (without extension).
+ * @param headers Request headers, including authentication.
+ * @returns The URL of the saved image.
+ */
+async function uploadImageToServer(base64Data: string, format: string, characterName: string, fileName: string, headers: Record<string, string>): Promise<string> {
+  const response = await fetch('/api/images/upload', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      image: base64Data,
+      format,
+      ch_name: characterName,
+      filename: fileName,
+    }),
+  });
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.error || `Failed to upload image to the server (${response.status})`);
+  }
+  const responseData = await response.json();
+  return responseData.path;
+}
+
+/**
+ * Re-renders a message so that media attachments added to it programmatically become
+ * visible in the chat UI. The message was already drawn before the attachments were
+ * added, so appendMediaToMessage() is invoked again to rebuild its media container.
+ * Respects the "displayImagesInChat" setting; when disabled the attachments still reach
+ * the model and render after a chat reload, they just are not injected mid-generation.
+ * @param context The SillyTavern context.
+ * @param message The message whose media attachments should be rendered.
+ */
+function showMessageMediaInChat(context: any, message: any): void {
+  try {
+    const settings = context.extensionSettings?.mcp;
+    if (settings && settings.displayImagesInChat === false) {
+      return;
+    }
+
+    const messageIndex = context.chat.indexOf(message);
+    if (messageIndex < 0) {
+      return;
+    }
+
+    const messageElement = $(`.mes[mesid="${messageIndex}"]`);
+    if (messageElement.length === 0) {
+      return;
+    }
+
+    context.appendMediaToMessage(message, messageElement, 'keep');
+    context.saveChat();
+  } catch (error) {
+    console.error('[MCPClient] Failed to render message media in the chat UI:', error);
+  }
+}
+
+/**
+ * If an MCP tool result contains image content, uploads those images and attaches
+ * them to the most recent user message as media attachments. This lets them reach
+ * the model as actual images (the same path as "Attach a file") instead of being
+ * tokenized as base64 text. The returned result has the image content blocks removed.
+ * @param result The raw MCP tool result.
+ * @returns The result with image blocks removed, or the original result if there are no images.
+ */
+async function attachImagesFromToolResult(result: any): Promise<any> {
+  const content = result?.data?.content;
+  if (!Array.isArray(content)) {
+    return result;
+  }
+  const imageBlocks = content.filter((block: any) => block?.type === 'image' && typeof block.data === 'string' && block.data.length > 0);
+  if (imageBlocks.length === 0) {
+    return result;
+  }
+
+  const context = SillyTavern.getContext();
+  const chatMessages = Array.isArray(context.chat) ? context.chat : [];
+  let targetMessage: any = null;
+  for (let i = chatMessages.length - 1; i >= 0; i--) {
+    if (chatMessages[i]?.is_user) {
+      targetMessage = chatMessages[i];
+      break;
+    }
+  }
+  if (!targetMessage) {
+    console.warn('[MCPClient] A tool result contained images, but there is no user message to attach them to.');
+    return result;
+  }
+
+  const attachments: any[] = [];
+  for (let i = 0; i < imageBlocks.length; i++) {
+    const block = imageBlocks[i];
+    try {
+      const format = getExtensionFromMimeType(block.mimeType);
+      const fileName = `mcp_image_${Date.now()}_${i}`;
+      const url = await uploadImageToServer(block.data, format, (context as any).name2 ?? '', fileName, context.getRequestHeaders());
+      attachments.push({ url, type: 'image', title: fileName, source: 'upload' });
+    } catch (error) {
+      console.error('[MCPClient] Failed to attach an image from the MCP tool result:', error);
+    }
+  }
+
+  if (attachments.length === 0) {
+    return result;
+  }
+
+  if (!targetMessage.extra || typeof targetMessage.extra !== 'object') {
+    targetMessage.extra = {};
+  }
+  if (!Array.isArray(targetMessage.extra.media)) {
+    targetMessage.extra.media = [];
+  }
+  targetMessage.extra.media.push(...attachments);
+  targetMessage.extra.media_index = targetMessage.extra.media.length - 1;
+  targetMessage.extra.inline_image = true;
+
+  showMessageMediaInChat(context, targetMessage);
+
+  return {
+    ...result,
+    data: {
+      ...result.data,
+      content: content.filter((block: any) => block?.type !== 'image'),
+    },
+  };
+}
+
 export class MCPClient {
   /**
    * A map of connected MCP servers.
@@ -132,7 +279,8 @@ export class MCPClient {
       description: tool.description || `Tool from MCP server "${serverName}"`,
       parameters: tool.inputSchema || { type: 'object', properties: {} },
       action: async (parameters: any) => {
-        return await this.callTool(serverName, tool.name, parameters);
+        const result = await this.callTool(serverName, tool.name, parameters);
+        return await attachImagesFromToolResult(result);
       },
       formatMessage: async (parameters: any) => {
         return `Calling MCP tool "${tool.name}" on server "${serverName}"`;
